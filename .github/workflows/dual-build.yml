@@ -1,0 +1,154 @@
+name: dual-build
+
+# 为了 xiaomi745 的 8G sheng 平板构建 macOS 27.3（幻梦 huanmeng/main 代码 + linux 分区双系统移植）
+on:
+  workflow_dispatch:
+  push:
+    branches: [sheng-dual]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_UNIQUE_CHIP_ID: "00000437e85da1e0"
+      WORKDIR: out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: map UniXNU submodule URLs to zus12873 forks
+        run: git config --global url."https://github.com/zus12873/".insteadOf "https://github.com/UniXNU/"
+
+      - name: checkout device (sheng-dual)
+        uses: actions/checkout@v4
+        with:
+          path: device
+          ref: sheng-dual
+          submodules: recursive
+
+      - name: checkout UniXNU (huanmeng/main pin 716bf7a)
+        uses: actions/checkout@v4
+        with:
+          repository: xiaomi745/UniXNU
+          ref: 716bf7aa7ca58e9b3483d4f2b3bf3841b6c5daaa
+          path: UniXNU
+          submodules: recursive
+
+      - name: checkout uefi-sheng (huanmeng/main pin ec496e3)
+        uses: actions/checkout@v4
+        with:
+          repository: xiaomi745/uefi-sheng
+          ref: ec496e3ff2d4edf7df3fb06800397f44d776820c
+          path: uefi-sheng
+          submodules: recursive
+
+      - name: checkout NativeMetal (huanmeng/main pin 0758560)
+        uses: actions/checkout@v4
+        with:
+          repository: zus12873/NativeMetal
+          ref: 075856095fb2deae8e5b3e92da80a7fcae8124ed
+          path: NativeMetal
+
+      - name: patch RootLayout (userdata -> linux) and show board
+        run: |
+          set -euo pipefail
+          f=UniXNU/drivers/ShengUfs/RootLayout.h
+          sed -i '' 's/wanted\[\] = "userdata"/wanted[] = "linux"/' "$f"
+          grep -n 'wanted\[\]' "$f"
+          grep -n -A3 '^\["userdata"\]' device/board.toml
+          grep -n 'data_gib' device/board.toml
+
+      - name: install host tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf unifdef rustup blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+      - name: fetch deps (submodules, Apple sources, IPSW)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 unixnu fetch -D ../device --os macos-27
+          python3 unixnu ipsw fetch -D ../device --os macos-27
+
+      - name: make 90 GiB Data seed (unixnu/password, skip setup)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          OSIMG=$(python3 - <<'PY'
+import sys
+sys.path.insert(0, 'scripts')
+from unixnu.cli import parser
+from unixnu.config import Context
+from unixnu.ipsw import Ipsw
+args = parser().parse_args(['status', '-D', '../device', '--os', 'macos-27'])
+ctx = Context(args)
+print(Ipsw(ctx).disk_image('OS'))
+PY
+)
+          echo "OS image: $OSIMG"
+          ls -lh "$OSIMG"
+          mkdir -p "$WORKDIR/runtime"
+          sudo python3 scripts/make-macos-data-seed.py "$OSIMG" "$WORKDIR/runtime/data.dbr" --gib 90 --skip-setup --user unixnu:password
+          ls -lh "$WORKDIR/runtime/data.dbr"
+
+      - name: build kernel
+        working-directory: UniXNU
+        run: python3 unixnu build kernel -D ../device --os macos-27 --data-ramdisk "$WORKDIR/runtime/data.dbr"
+
+      - name: build userdata (root image)
+        working-directory: UniXNU
+        run: python3 unixnu build userdata -D ../device --os macos-27
+
+      - name: build payload
+        working-directory: UniXNU
+        run: |
+          python3 unixnu build payload -D ../device --os macos-27 \
+            --data-ramdisk "$WORKDIR/runtime/data.dbr" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
+
+      - name: build firmware
+        working-directory: UniXNU
+        run: python3 unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
+
+      - name: bootimg
+        working-directory: UniXNU
+        run: python3 unixnu bootimg -D ../device --os macos-27 --uefi ../uefi-sheng --data-ramdisk "$WORKDIR/runtime/data.dbr"
+
+      - name: collect outputs
+        if: always()
+        run: |
+          mkdir -p artifacts
+          find "UniXNU/$WORKDIR" -maxdepth 2 -type f \( -name '*.img' -o -name '*.json' -o -name '*.dbr' -o -name '*.macho' \) -print 2>/dev/null || true
+          for f in boot/boot.img userdata/userdata-root.img data.dbr package.manifest.json runtime/data.dbr payload/payload.img kernel/kernel.macho; do
+            p="UniXNU/$WORKDIR/$f"
+            [ -f "$p" ] && cp "$p" "artifacts/$(basename "$f")"
+          done
+          ls -la artifacts || true
+
+      - name: upload images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-dual-images
+          retention-days: 1
+          if-no-files-found: warn
+          path: artifacts/*
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-dual-logs
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/${{ env.WORKDIR }}/logs/*.log

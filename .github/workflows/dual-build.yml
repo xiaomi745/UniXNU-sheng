@@ -82,17 +82,7 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          OSIMG=$(python3 - <<'PY'
-import sys
-sys.path.insert(0, 'scripts')
-from unixnu.cli import parser
-from unixnu.config import Context
-from unixnu.ipsw import Ipsw
-args = parser().parse_args(['status', '-D', '../device', '--os', 'macos-27'])
-ctx = Context(args)
-print(Ipsw(ctx).disk_image('OS'))
-PY
-)
+          OSIMG=$(python3 -c "import sys; sys.path.insert(0,'scripts'); from unixnu.cli import parser; from unixnu.config import Context; from unixnu.ipsw import Ipsw; args=parser().parse_args(['status','-D','../device','--os','macos-27']); print(Ipsw(Context(args)).disk_image('OS'))")
           echo "OS image: $OSIMG"
           ls -lh "$OSIMG"
           mkdir -p "$WORKDIR/runtime"
